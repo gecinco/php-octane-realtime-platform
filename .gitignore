@@ -1,0 +1,9 @@
+/vendor
+/node_modules
+/storage/*.key
+/.phpunit.cache
+.env
+.env.backup
+composer.lock
+.DS_Store
+Thumbs.db
