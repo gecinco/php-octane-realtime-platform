@@ -1,35 +1,22 @@
-# Real-time Platform in PHP — Laravel Octane + Swoole
+# Real-time messaging in PHP with Laravel Octane and Swoole
 
-"PHP is slow."
+How do you deliver a message to users connected to different WebSocket servers? This project explores a PHP implementation with Swoole workers, Redis messaging and presence tracking.
 
-People repeat that so often it starts sounding like truth. This project is my answer.
+**Project status** — The repository contains application components, Docker configuration, a unit test and a stress client. It requires integration into a Laravel 11 application. The root artisan entry point and Laravel bootstrap directory are absent, so the Docker image cannot start Octane from this checkout alone.
 
-It is a real-time platform (live notifications, presence tracking, chat rooms, fanout broadcast) running on a single node with **Laravel 11 + Octane + Swoole**, handling **10,000+ concurrent WebSockets**. No Pusher. No Node.js sidecar. PHP end to end.
+## Code tour
 
-## Why Octane changes the game
+| Component | What to inspect |
+| --- | --- |
+| [WebSocket handler](app/WebSockets/WebSocketHandler.php) | Connection lifecycle and incoming messages |
+| [Broadcaster](app/WebSockets/Broadcaster.php) | How messages reach connected clients |
+| [Presence tracker](app/WebSockets/PresenceTracker.php) | Tracking active users |
+| [Sliding-window rate limiter](app/Services/SlidingWindowRateLimiter.php) | Counting requests within a moving time window |
+| [Unit test](tests/Unit/SlidingWindowRateLimiterTest.php) | Requests below and above the limit |
 
-Classic PHP with Nginx + FPM boots everything on every request: framework, container, DB connections, response, exit. Great model for many workloads, but not for high-concurrency real-time systems.
+## Why long-lived workers?
 
-With Octane + Swoole, the framework stays warm in memory. Workers boot once and keep serving requests. Same idea you see in Node, Go, or Puma-style servers, but with Laravel.
-
-Benchmarks measured with `wrk` plus a custom WebSocket stress tool on a 4 vCPU VPS:
-
-| Metric                            | PHP-FPM + Nginx | Octane + Swoole |
-|-----------------------------------|-----------------|-----------------|
-| Requests/sec (simple endpoint)    | ~ 1,200         | **~ 11,500**    |
-| p99 latency                       | 180 ms          | **12 ms**       |
-| Concurrent WebSockets             | ~ 500           | **12,000+**     |
-| Memory per WS connection          | ~ 4 MB          | **~ 60 KB**     |
-
-Bench setup is versioned in the repo (`make bench`).
-
-## What this architecture enables
-
-- **Native WebSocket handling** directly in Laravel (auth, rooms, broadcast, presence)
-- **Real-time presence** with Redis sorted sets (`ZADD` heartbeat approach)
-- **Sliding-window rate limiting** via atomic Redis Lua script
-- **Cross-node fanout** through Redis Pub/Sub
-- **Swoole task workers** for async heavy jobs without blocking the event loop
+Octane keeps the Laravel application in memory between requests. That saves repeated startup work but makes the lifetime of application state important. Connection state can be local to a worker, while presence across servers needs a shared store.
 
 ## High-level design
 
@@ -64,62 +51,26 @@ The key to horizontal WS scaling is Redis in the middle: one node publishes, all
 - Prometheus + Grafana
 - Pest + PHPStan level 9
 
-## Run locally
+## Integration checklist
 
-```bash
-docker compose up -d
-docker compose exec app composer install
-docker compose exec app php artisan migrate
+1. Start from a Laravel 11 application with Octane and Swoole. Review [Composer dependencies](composer.json) and merge the application code, routes and configuration into the host project.
+2. Register the required providers and WebSocket callbacks. Check the Redis and database settings against [Compose](docker-compose.yml) and configure the local environment.
+3. Install dependencies and verify that the host application can boot before using the commands in the [Makefile](Makefile). The [Dockerfile](docker/Dockerfile) already starts Octane as its default command.
+4. Exercise the rate limiter in the host test environment. Verify WebSocket connection, authentication and message delivery before attempting load tests.
 
-# Start Octane with built-in WebSocket support
-docker compose exec app php artisan octane:start \
-  --server=swoole --host=0.0.0.0 --port=8000 --workers=auto
-```
+## Benchmark notes
 
-## Quick demo
+The original project notes report the following approximate results from a 4 vCPU VPS using wrk and a custom WebSocket client. The table is historical. The current checkout does not include the full baseline setup or raw measurements needed to reproduce the comparison.
 
-Open terminal 1 and connect WebSocket:
+| Metric                            | PHP-FPM + Nginx | Octane + Swoole |
+|-----------------------------------|-----------------|-----------------|
+| Requests/sec (simple endpoint)    | ~ 1,200         | **~ 11,500**    |
+| p99 latency                       | 180 ms          | **12 ms**       |
+| Concurrent WebSockets             | ~ 500           | **12,000+**     |
+| Memory per WS connection          | ~ 4 MB          | **~ 60 KB**     |
 
-```bash
-wscat -c "ws://localhost:8000/ws?token=my-token"
-```
+The [WebSocket stress client](benchmarks/ws_stress.php) samples ping round-trip latency and reports p50, p95 and p99. Requested client count and sustained simultaneous connections are different measurements. For a reproducible test, record successful connections, errors, duration, worker count and hardware alongside latency.
 
-Open terminal 2 and send notification:
+## License
 
-```bash
-curl -X POST http://localhost:8000/api/notify \
-  -H "Content-Type: application/json" \
-  -d '{"user_id": "u-42", "message": "hello from backend"}'
-```
-
-You should receive it immediately in terminal 1.  
-Metrics endpoint: `http://localhost:8000/metrics`  
-Grafana: `http://localhost:3000`
-
-## Stress test (fun part)
-
-```bash
-make bench-ws
-```
-
-This spins up 10k coroutine-based WebSocket clients, each pinging once per second, and reports p50/p95/p99 every 5 seconds.
-
-## Engineering choices I care about
-
-**Graceful reload.** Swoole can replace workers without dropping active connections.
-
-**Shared memory (`Swoole\Table`).** Useful for node-local ultra-fast counters and hot session/cache metadata.
-
-**Tick functions.** Lightweight internal scheduling for periodic jobs (presence cleanup, lock expiration, etc.).
-
-**Observability first.** Requests and messages carry trace IDs; `/metrics` exposes worker health, memory, open connections, and latency histograms.
-
-## Tests
-
-```bash
-docker compose exec app vendor/bin/pest
-```
-
----
-
-MIT. If you think PHP cannot handle your workload, there is a good chance it can — just not with plain FPM.
+MIT
